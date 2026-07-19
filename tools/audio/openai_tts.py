@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from tools.base_tool import (
     BaseTool,
@@ -61,11 +62,27 @@ class OpenAITTS(BaseTool):
         "fully offline production",
     ]
 
+    # --- Authoritative pricing & safety bounds (consumed by the budget gate) ---
+    # Only models with an authoritative, defensible per-character price are
+    # enabled this milestone. gpt-4o-mini-tts is intentionally absent: its cost
+    # is token- and audio-output-based, so it needs a dedicated bound before it
+    # can be safely enabled. Any model not listed here is refused before the
+    # OpenAI client is constructed -- we never apply an assumed rate.
+    MODEL_PRICE_PER_CHAR = {
+        "tts-1": 0.000015,      # $15 / 1M characters
+        "tts-1-hd": 0.000030,   # $30 / 1M characters
+    }
+    # Cinematic-narration default: the higher-fidelity model.
+    DEFAULT_MODEL = "tts-1-hd"
+    # OpenAI's hard per-request input limit. Oversized text is rejected, never
+    # truncated.
+    MAX_INPUT_CHARS = 4096
+
     input_schema = {
         "type": "object",
         "required": ["text"],
         "properties": {
-            "text": {"type": "string"},
+            "text": {"type": "string", "maxLength": MAX_INPUT_CHARS},
             "voice": {
                 "type": "string",
                 "default": "alloy",
@@ -73,8 +90,12 @@ class OpenAITTS(BaseTool):
             },
             "model": {
                 "type": "string",
-                "default": "gpt-4o-mini-tts",
-                "description": "OpenAI speech model",
+                "default": DEFAULT_MODEL,
+                "enum": list(MODEL_PRICE_PER_CHAR),
+                "description": (
+                    "OpenAI speech model. Restricted to models with authoritative "
+                    "per-character pricing (tts-1, tts-1-hd)."
+                ),
             },
             "format": {
                 "type": "string",
@@ -90,7 +111,10 @@ class OpenAITTS(BaseTool):
             },
             "instructions": {
                 "type": "string",
-                "description": "Optional delivery instructions. Supported by gpt-4o-mini-tts.",
+                "description": (
+                    "Delivery instructions. NOT supported by tts-1 / tts-1-hd; a "
+                    "non-empty value is rejected before dispatch this milestone."
+                ),
             },
             "speed": {
                 "type": "number",
@@ -116,12 +140,43 @@ class OpenAITTS(BaseTool):
             return ToolStatus.AVAILABLE
         return ToolStatus.UNAVAILABLE
 
-    def estimate_cost(self, inputs: dict[str, Any]) -> float:
-        return round(len(inputs.get("text", "")) * 0.000015, 4)
+    def _rate_per_char(self, model: str) -> Optional[float]:
+        """Authoritative per-character USD rate, or None if the model is unpriced."""
+        return self.MODEL_PRICE_PER_CHAR.get(model)
 
     @staticmethod
-    def _supports_instructions(model: str) -> bool:
-        return model.startswith("gpt-4o-mini-tts")
+    def _ceil_to_usd(amount: float) -> float:
+        """Round a dollar amount UP to 4 decimals (never to nearest).
+
+        The reserved upper bound must never sit a fraction below the true worst
+        case, so any fractional cent-thousandth rounds up. The 1e-9 nudge
+        absorbs binary float dust so an exact value is not bumped a whole unit.
+        """
+        return math.ceil(amount * 10000 - 1e-9) / 10000
+
+    def estimate_cost(self, inputs: dict[str, Any]) -> float:
+        rate = self._rate_per_char(inputs.get("model", self.DEFAULT_MODEL))
+        if rate is None:
+            # Unpriced model -> refused before any billable dispatch, so no
+            # spend is estimated (and no assumed rate is invented).
+            return 0.0
+        return round(len(str(inputs.get("text") or "")) * rate, 4)
+
+    def max_cost_usd(self, inputs: dict[str, Any]) -> Optional[float]:
+        """Upper bound = actual chars x authoritative rate x (1 + max_retries).
+
+        One execute() can bill up to (1 + retry_policy.max_retries) provider
+        requests -- the SAME value handed to the OpenAI client's max_retries --
+        so the bound multiplies the per-request price by exactly that, then
+        rounds UP. Returns None for an unpriced model: the gate then fails
+        closed rather than letting an unbounded call reach the provider.
+        """
+        rate = self._rate_per_char(inputs.get("model", self.DEFAULT_MODEL))
+        if rate is None:
+            return None
+        chars = len(str(inputs.get("text") or ""))
+        attempts = 1 + max(0, self.retry_policy.max_retries)
+        return self._ceil_to_usd(chars * rate * attempts)
 
     def execute(self, inputs: dict[str, Any]) -> ToolResult:
         if not os.environ.get("OPENAI_API_KEY"):
@@ -138,24 +193,49 @@ class OpenAITTS(BaseTool):
         return result
 
     def _generate(self, inputs: dict[str, Any]) -> ToolResult:
+        text = inputs["text"]
+        model = inputs.get("model", self.DEFAULT_MODEL)
+
+        # All fail-closed checks run BEFORE importing/constructing the client or
+        # dispatching any request.
+        if len(text) > self.MAX_INPUT_CHARS:
+            return ToolResult(
+                success=False,
+                error=(
+                    f"OpenAI TTS input is {len(text)} characters, over the "
+                    f"{self.MAX_INPUT_CHARS}-character limit. Split the text into "
+                    f"shorter segments; it is rejected, not truncated."
+                ),
+            )
+        if model not in self.MODEL_PRICE_PER_CHAR:
+            return ToolResult(
+                success=False,
+                error=(
+                    f"OpenAI TTS model {model!r} has no authoritative per-character "
+                    f"price in this milestone and is refused before dispatch. "
+                    f"Supported: {', '.join(self.MODEL_PRICE_PER_CHAR)}. "
+                    f"(gpt-4o-mini-tts needs a token-and-audio-output-aware bound "
+                    f"before it can be enabled.)"
+                ),
+            )
+        if inputs.get("instructions"):
+            return ToolResult(
+                success=False,
+                error=(
+                    f"OpenAI TTS delivery 'instructions' are not supported by "
+                    f"{model}; only gpt-4o-mini-tts accepts them, and it is not "
+                    f"enabled this milestone. Omit 'instructions'."
+                ),
+            )
+
         from openai import OpenAI
 
         from tools.analysis.audio_probe import probe_duration
 
-        text = inputs["text"]
-        model = inputs.get("model", "gpt-4o-mini-tts")
         voice = inputs.get("voice", "alloy")
         fmt = inputs.get("response_format") or inputs.get("format", "mp3")
-        if inputs.get("instructions") and not self._supports_instructions(model):
-            return ToolResult(
-                success=False,
-                error=(
-                    "OpenAI TTS instructions are only supported by "
-                    "gpt-4o-mini-tts. Use that model or omit instructions."
-                ),
-            )
 
-        client = OpenAI()
+        client = OpenAI(max_retries=self.retry_policy.max_retries)
         output_path = Path(inputs.get("output_path", f"openai_tts.{fmt}"))
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
