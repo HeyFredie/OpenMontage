@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
 import os
 import time
 from pathlib import Path
@@ -21,6 +25,33 @@ from .schemas import (
     TURBO_SUCCESS_STATUS,
 )
 
+# Kling's documented JWT parameters (HS256; payload {iss, exp, nbf}).
+_JWT_TTL_SECONDS = 1800        # token lifetime per Kling docs
+_JWT_NBF_SKEW_SECONDS = 5      # backdate nbf to tolerate clock skew
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _encode_kling_jwt(access_key: str, secret_key: str, *, now: float | None = None) -> str:
+    """Build a fresh Kling HS256 JWT in memory. Never logged, cached, or persisted."""
+    issued = int(time.time() if now is None else now)
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "iss": access_key,
+        "exp": issued + _JWT_TTL_SECONDS,
+        "nbf": issued - _JWT_NBF_SKEW_SECONDS,
+    }
+    signing_input = ".".join(
+        _b64url(json.dumps(part, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+        for part in (header, payload)
+    )
+    signature = hmac.new(
+        secret_key.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256
+    ).digest()
+    return f"{signing_input}.{_b64url(signature)}"
+
 
 class KlingClient:
     """Small synchronous client for the official Kling API."""
@@ -31,24 +62,59 @@ class KlingClient:
         base_url: str | None = None,
         session: Any | None = None,
         max_retries: int = 2,
+        access_key: str | None = None,
+        secret_key: str | None = None,
     ) -> None:
         self.api_key = api_key if api_key is not None else os.environ.get("KLING_API_KEY")
+        self._access_key = access_key
+        self._secret_key = secret_key
         self.base_url = (base_url or os.environ.get("KLING_API_BASE_URL") or DEFAULT_API_BASE_URL).rstrip("/")
         self.session = session or requests.Session()
         self.max_retries = max_retries
 
     @property
     def headers(self) -> dict[str, str]:
-        if not self.api_key:
-            raise KlingAPIError(
-                "KLING_API_KEY is not set. Configure KLING_API_KEY for official Kling API access.",
-                http_status=401,
-            )
         return {
-            "Authorization": f"Bearer {self.api_key}",
+            "Authorization": f"Bearer {self._auth_token()}",
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
+
+    def _auth_token(self) -> str:
+        """Resolve a Bearer token freshly, in memory, for a single request.
+
+        Preferred: a short-lived HS256 JWT from KLING_ACCESS_KEY + KLING_SECRET_KEY
+        (Kling's documented method). Legacy fallback: a pre-generated token in
+        KLING_API_KEY. Credentials and the JWT are never logged, cached, or persisted.
+        """
+        access_key = (
+            self._access_key if self._access_key is not None
+            else os.environ.get("KLING_ACCESS_KEY") or ""
+        ).strip()
+        secret_key = (
+            self._secret_key if self._secret_key is not None
+            else os.environ.get("KLING_SECRET_KEY") or ""
+        ).strip()
+
+        if access_key or secret_key:
+            if not (access_key and secret_key):
+                raise KlingAPIError(
+                    "Kling JWT auth requires BOTH KLING_ACCESS_KEY and KLING_SECRET_KEY; "
+                    "one is missing or empty. (No credential value is shown.)",
+                    http_status=401,
+                )
+            return _encode_kling_jwt(access_key, secret_key)
+
+        legacy = (self.api_key or "").strip()
+        if legacy:
+            return legacy
+
+        raise KlingAPIError(
+            "Kling authentication is not configured. Set KLING_ACCESS_KEY and "
+            "KLING_SECRET_KEY (preferred; a fresh JWT is generated per request), or "
+            "provide a pre-generated token via KLING_API_KEY. (No credential value is shown.)",
+            http_status=401,
+        )
 
     def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("post", path, json=payload)
