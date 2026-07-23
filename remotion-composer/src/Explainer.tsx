@@ -55,6 +55,15 @@ import { ScreenshotScene } from "./components/ScreenshotScene";
 import type { ScreenshotStep } from "./components/ScreenshotScene";
 import { ProviderChip } from "./components/ProviderChip";
 import type { ParticleType } from "./components/ParticleOverlay";
+import {
+  MinistryClosingCard,
+  MinistryCornerMark,
+  MinistryScriptureCard,
+  MinistrySceneEnvelope,
+  MinistrySectionCard,
+  MinistryTitleCard,
+  type MinistryConfig,
+} from "./components/MinistryCards";
 import { resolveTheme, type ThemeConfig, DEFAULT_THEME } from "./Root";
 
 // Load Space Grotesk font for cinematic typography
@@ -254,6 +263,9 @@ interface Cut {
   animation?: string;
   transition_in?: string;
   transition_out?: string;
+  // Ministry cards (cinematic_ministry preset)
+  reference?: string; // scripture reference, e.g. "Hebrews 11:1"
+  transition_style?: string; // per-cut override of the preset transition
   transform?: {
     animation?: string;
     scale?: number;
@@ -536,7 +548,7 @@ const BackgroundVideoLayer: React.FC<{
   );
 };
 
-const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme }) => {
+const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig; ministry?: MinistryConfig }> = ({ cut, theme, ministry }) => {
   // Wrap component with background video or image if specified
   const maybeWrapWithBg = (element: React.ReactElement) => {
     if (cut.backgroundVideo) {
@@ -570,6 +582,57 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme 
   const bgColor = (rawBg === theme.backgroundColor || rawBg === "#0F172A" || rawBg === "#0f172a") ? "transparent" : rawBg;
   const textColor = cut.color || theme.textColor;
   const accent = cut.accentColor || theme.accentColor;
+
+  // Ministry card types (cinematic_ministry preset). Cards animate inside
+  // their fixed scene window — boundaries and total duration are unchanged.
+  if (cut.type && cut.type.startsWith("ministry_")) {
+    const m = ministry || {};
+    const cardTheme = {
+      accentColor: accent,
+      textColor,
+      mutedTextColor: theme.mutedTextColor,
+      headingFont: theme.headingFont,
+      bodyFont: theme.bodyFont,
+    };
+    const envelope = (element: React.ReactElement) => (
+      <MinistrySceneEnvelope
+        transitionStyle={cut.transition_style || m.transitionStyle}
+        transitionDuration={m.transitionDuration}
+      >
+        {element}
+      </MinistrySceneEnvelope>
+    );
+    if (cut.type === "ministry_title") {
+      return envelope(
+        <MinistryTitleCard
+          primary={cut.text || m.titlePrimary || m.name || ""}
+          secondary={cut.subtitle || m.titleSecondary}
+          ministry={m}
+          theme={cardTheme}
+        />
+      );
+    }
+    if (cut.type === "ministry_section") {
+      return envelope(
+        <MinistrySectionCard primary={cut.text || ""} secondary={cut.subtitle} theme={cardTheme} />
+      );
+    }
+    if (cut.type === "ministry_scripture") {
+      return envelope(
+        <MinistryScriptureCard verse={cut.text || ""} reference={cut.reference} theme={cardTheme} />
+      );
+    }
+    if (cut.type === "ministry_closing") {
+      return envelope(
+        <MinistryClosingCard
+          primary={cut.text || m.closingPrimary || m.name || ""}
+          secondary={cut.subtitle || m.closingSecondary}
+          ministry={m}
+          theme={cardTheme}
+        />
+      );
+    }
+  }
 
   // Explicit component types — use theme-derived defaults for colors
   if (cut.type === "text_card" && cut.text) {
@@ -786,6 +849,12 @@ export const Explainer: React.FC<ExplainerProps> = (props) => {
   // Resolve theme from props — playbook name, theme name, or custom themeConfig
   const theme = resolveTheme(props as Record<string, unknown>);
 
+  // Ministry branding (cinematic_ministry preset) — optional, never required
+  const ministry = props.ministry as MinistryConfig | undefined;
+  const cornerPlacement = ministry?.logoPlacement || "all";
+  const showCornerMark =
+    !!ministry?.logo && (cornerPlacement === "corner" || cornerPlacement === "all");
+
   return (
     <AbsoluteFill style={{ background: theme.backgroundColor, fontFamily: theme.headingFont || fontFamily }}>
       {/* Layer 0: Animated gradient background — driven by theme */}
@@ -798,7 +867,7 @@ export const Explainer: React.FC<ExplainerProps> = (props) => {
 
         return (
           <Sequence key={cut.id} from={from} durationInFrames={duration}>
-            <SceneRenderer cut={cut} theme={theme} />
+            <SceneRenderer cut={cut} theme={theme} ministry={ministry} />
           </Sequence>
         );
       })}
@@ -816,6 +885,9 @@ export const Explainer: React.FC<ExplainerProps> = (props) => {
           </Sequence>
         );
       })}
+
+      {/* Layer 2b: Persistent ministry corner mark (optional) */}
+      {showCornerMark && <MinistryCornerMark logo={ministry!.logo!} />}
 
       {/* Layer 3: Captions (word-by-word highlight) */}
       {captions && captions.length > 0 && (

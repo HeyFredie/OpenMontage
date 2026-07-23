@@ -1,0 +1,95 @@
+# The cinematic_ministry Visual Preset (Checkpoint A)
+
+A reusable cinematic look for ministry videos: restrained warm-gold
+accents on a deep, calm palette with serif display typography. Everything
+here runs locally — no paid services, no downloads, no font fetching.
+
+## Turning it on
+
+Put one line in your project's `visual_settings.json`:
+
+```json
+{ "visual_preset": "cinematic_ministry" }
+```
+
+That alone restyles a normal project: the color palette, typography, and
+motion pacing change everywhere, and your existing title/text scenes are
+automatically presented as cinematic cards. Projects that don't select a
+preset look exactly as they did before.
+
+## How your scenes become cards
+
+Existing scenes are mapped automatically, in this order, and no scene is
+ever counted twice or retimed:
+
+1. Scenes you explicitly mark `ministry_title`, `ministry_section`,
+   `ministry_scripture`, or `ministry_closing` stay as marked.
+2. A scene with a `reference` (e.g. "Hebrews 11:1") becomes a
+   **scripture card** — verse large and readable, reference in gold.
+3. An `end_tag` scene becomes the **closing card**.
+4. Of the remaining title/text scenes: the first becomes the **title
+   card**, the last becomes the **closing card** (only if none exists
+   yet), and the ones in between become **section cards**.
+5. A single title/text scene becomes the title card only.
+
+Charts, video clips, terminal demos, and images keep their type and simply
+receive the new palette.
+
+## Every setting and its default
+
+| Setting | Default | Notes |
+|---|---|---|
+| `visual_preset` | *(none)* | Set to `cinematic_ministry` to activate |
+| `primary_color` | `#152238` | Deep navy |
+| `accent_color` | `#C9A227` | Restrained warm gold |
+| `heading_font` | Georgia/Palatino serif stack | Local fonts only |
+| `body_font` | Segoe UI system stack | Local fonts only |
+| `transition_style` | `fade_through_background` | Or `soft_rise` |
+| `transition_duration` | `0.6` | Seconds, allowed 0.2–1.5 |
+| `ministry_name` | *(empty)* | Shown on title/closing when set |
+| `ministry_logo` | *(empty)* | Optional image path; never required |
+| `logo_placement` | `all` | `intro`, `closing`, `corner`, `intro_closing`, `all`, `none` |
+| `title_primary` / `title_secondary` | *(empty)* | Fallback title text |
+| `closing_primary` / `closing_secondary` | *(empty)* | Fallback closing text |
+
+Example with overrides:
+
+```json
+{
+  "visual_preset": "cinematic_ministry",
+  "ministry_name": "Be Still & Know Ministries",
+  "ministry_logo": "assets/logo.png",
+  "logo_placement": "corner",
+  "transition_style": "soft_rise"
+}
+```
+
+## Transitions
+
+Both transitions animate each scene inside its own time slot, so narration
+timing, caption timing, and total video length never change:
+
+- **fade_through_background** (default) — each scene fades in from and
+  out to the shared background.
+- **soft_rise** — the same fade with a gentle upward settle.
+
+A single scene can override the style with `"transition_style"` on that
+scene.
+
+## Branding (all optional)
+
+With a logo configured, `logo_placement` controls an intro-card logo, a
+closing-card logo, and/or a subtle persistent corner mark (top-right,
+inside the safe margin, aspect preserved, restrained opacity). No logo, no
+problem — every card renders normally without one.
+
+## Works with what you already have
+
+Phase 1 narration settings and Phase 2 premium captions (including the
+readability gate) are untouched and continue to work alongside the preset.
+
+## Deferred to Checkpoint B
+
+Lower thirds, parallax/Ken Burns motion, warm-light overlays, particles,
+background music and ducking, video backgrounds, stock or AI imagery, and
+any preset editor UI.

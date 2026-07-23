@@ -1745,6 +1745,14 @@ class VideoCompose(BaseTool):
                     posix = resolved.as_posix()
                     cut["source"] = f"file:///{posix}" if not posix.startswith("/") else f"file://{posix}"
 
+        # --- Phase 3A: project visual preset (cinematic_ministry) --------
+        # Applied BEFORE the playbook fallback so precedence is:
+        # explicit themeConfig > visual preset > playbook-derived theme.
+        props, preset_error = self._apply_visual_preset(props, output_path)
+        if preset_error is not None:
+            return preset_error
+        applied_preset = (props.get("ministry") or {}).get("preset")
+
         # Build a custom themeConfig from the playbook's actual colors.
         # This ensures every video gets a unique visual identity derived
         # from its production decisions — not picked from a preset menu.
@@ -1856,9 +1864,81 @@ class VideoCompose(BaseTool):
                 "operation": "remotion_render",
                 "output": str(output_path),
                 "profile": profile_name,
+                "visual_preset": applied_preset,
             },
             artifacts=[str(output_path)],
         )
+
+    def _apply_visual_preset(
+        self, props: dict[str, Any], output_path: Path
+    ) -> tuple[dict[str, Any], ToolResult | None]:
+        """Apply the project's visual preset to Remotion props (Phase 3A).
+
+        Activation: ``props["visual_preset"]`` (from edit_decisions) or the
+        project's visual_settings.json. No preset selected → props are
+        returned unchanged, preserving legacy visual behavior exactly.
+
+        When active: the preset theme is merged UNDER any explicit
+        themeConfig, ministry branding props are attached (a configured
+        logo that does not exist on disk is dropped — never required), and
+        existing semantic cut types are deterministically mapped to the
+        ministry card treatments with all timing fields untouched.
+        """
+        from lib.visual_settings import (
+            VisualSettings,
+            VisualSettingsError,
+            map_cuts_for_preset,
+        )
+
+        # Existing workspace convention: nearest ancestor marked as a
+        # project (project.json) or carrying visual settings.
+        project_dir = Path(output_path).parent
+        for parent in [project_dir, *project_dir.parents]:
+            if (parent / "visual_settings.json").exists() or (
+                parent / "project.json"
+            ).exists():
+                project_dir = parent
+                break
+
+        try:
+            settings = VisualSettings.load(project_dir)
+            if props.get("visual_preset") and not settings.visual_preset:
+                settings.visual_preset = str(props["visual_preset"])
+            settings.validate()
+        except VisualSettingsError as exc:
+            return props, ToolResult(
+                success=False, error=f"Invalid visual settings: {exc}"
+            )
+        if not settings.is_active:
+            return props, None  # legacy behavior preserved
+
+        # Preset theme merges under any explicitly supplied themeConfig.
+        props["themeConfig"] = {
+            **settings.theme_config(),
+            **(props.get("themeConfig") or {}),
+        }
+
+        ministry = settings.ministry_props()
+        logo = ministry.get("logo")
+        if logo:
+            logo_path = Path(logo)
+            if not logo_path.is_absolute():
+                logo_path = project_dir / logo_path
+            if logo_path.exists():
+                # Embed as a data URI: headless Chrome refuses file:// for
+                # <Img> resources served from the bundled composition, and
+                # branding marks are small enough to inline safely.
+                import base64
+                mime = "image/svg+xml" if logo_path.suffix.lower() == ".svg" \
+                    else f"image/{logo_path.suffix.lstrip('.').lower() or 'png'}"
+                encoded = base64.b64encode(logo_path.read_bytes()).decode("ascii")
+                ministry["logo"] = f"data:{mime};base64,{encoded}"
+            else:
+                ministry.pop("logo")  # optional — never required for render
+        props["ministry"] = ministry
+
+        props["cuts"] = map_cuts_for_preset(props.get("cuts", []))
+        return props, None
 
     # ------------------------------------------------------------------
     # Final self-review — mandatory post-render inspection
