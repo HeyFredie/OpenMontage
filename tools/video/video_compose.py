@@ -459,6 +459,7 @@ class VideoCompose(BaseTool):
         temp_segments: list[Path] = []
         concat_path: Path | None = None
         concat_out: Path | None = None
+        precaption_out: Path | None = None
 
         try:
             for i, cut in enumerate(cuts):
@@ -604,15 +605,26 @@ class VideoCompose(BaseTool):
             ]
             self.run_command(cmd)
 
-            # Step 3: Apply subtitles and/or replace audio
+            # Step 3: Apply subtitles and/or replace audio.
+            # Premium captions (Phase 2) are the default whenever subtitle_gen
+            # caption-JSON cue data exists for the subtitle source; the legacy
+            # ASS burn runs only when that cue data is genuinely unavailable.
+            # Exactly one of the two paths burns — never both.
             final_input = concat_out
             vfilters = []
+            premium_cues_path: Optional[Path] = None
+            caption_renderer: Optional[str] = None
 
             if subtitle_path and Path(subtitle_path).exists():
-                style = inputs.get("subtitle_style", {})
-                ass_style = self._build_subtitle_style(style)
-                sub_escaped = str(Path(subtitle_path).resolve()).replace("\\", "/").replace(":", "\\:")
-                vfilters.append(f"subtitles='{sub_escaped}':force_style='{ass_style}'")
+                premium_cues_path = self._caption_cues_path(Path(subtitle_path))
+                if premium_cues_path is not None:
+                    caption_renderer = "premium"
+                else:
+                    caption_renderer = "ass"
+                    style = inputs.get("subtitle_style", {})
+                    ass_style = self._build_subtitle_style(style)
+                    sub_escaped = str(Path(subtitle_path).resolve()).replace("\\", "/").replace(":", "\\:")
+                    vfilters.append(f"subtitles='{sub_escaped}':force_style='{ass_style}'")
 
             cmd = ["ffmpeg", "-y", "-i", str(final_input)]
 
@@ -649,8 +661,29 @@ class VideoCompose(BaseTool):
             else:
                 cmd.extend(["-c:a", "copy"])
 
-            cmd.append(str(output_path))
+            # With premium captions, encode to an uncaptioned intermediate;
+            # burn_captions produces the final output only when its
+            # readability gate passes.
+            encode_target = output_path
+            if premium_cues_path is not None:
+                precaption_out = temp_dir / "precaption.mp4"
+                encode_target = precaption_out
+            cmd.append(str(encode_target))
             self.run_command(cmd)
+
+            caption_data: dict[str, Any] = {}
+            if premium_cues_path is not None:
+                burn = self._premium_caption_burn(
+                    encode_target, premium_cues_path, output_path
+                )
+                if not burn.success:
+                    # Readability failure blocks the export — no ASS
+                    # fallback, and output_path was never written.
+                    return burn
+                caption_data = {
+                    "caption_preset": burn.data["caption_preset"],
+                    "readability": burn.data["readability"],
+                }
 
             return ToolResult(
                 success=True,
@@ -658,6 +691,8 @@ class VideoCompose(BaseTool):
                     "operation": "compose",
                     "cut_count": len(cuts),
                     "has_subtitles": subtitle_path is not None,
+                    "caption_renderer": caption_renderer,
+                    **caption_data,
                     "has_mixed_audio": audio_path is not None,
                     "profile": profile_name,
                     "output": str(output_path),
@@ -669,7 +704,7 @@ class VideoCompose(BaseTool):
             for f in temp_segments:
                 if f.exists():
                     f.unlink()
-            for f in [concat_path, concat_out]:
+            for f in [concat_path, concat_out, precaption_out]:
                 if f is not None and f.exists():
                     f.unlink()
             if temp_dir.exists():
@@ -2407,6 +2442,16 @@ class VideoCompose(BaseTool):
         if not subtitle_path.exists():
             return ToolResult(success=False, error=f"Subtitle file not found: {subtitle_path}")
 
+        # Premium captions are the default whenever cue data is available;
+        # same shared path (and blocking readability gate) as _compose.
+        premium_cues = self._caption_cues_path(subtitle_path)
+        if premium_cues is not None:
+            result = self._premium_caption_burn(input_path, premium_cues, output_path)
+            if result.success:
+                result.data["operation"] = "burn_subtitles"
+            return result
+
+        # Legacy ASS fallback: caption cue data genuinely unavailable.
         style = inputs.get("subtitle_style", {})
         ass_style = self._build_subtitle_style(style)
         sub_escaped = str(subtitle_path.resolve()).replace("\\", "/").replace(":", "\\:")
@@ -2428,6 +2473,7 @@ class VideoCompose(BaseTool):
             success=True,
             data={
                 "operation": "burn_subtitles",
+                "caption_renderer": "ass",
                 "output": str(output_path),
             },
             artifacts=[str(output_path)],
@@ -2618,6 +2664,97 @@ class VideoCompose(BaseTool):
         parts.append(f"MarginV={style.get('margin_v', 40)}")
         parts.append(f"Alignment={style.get('alignment', 2)}")
         return ",".join(parts)
+
+    # ---- Premium caption path (Phase 2 wiring) ----------------------------
+
+    @staticmethod
+    def _caption_cues_path(subtitle_path: Path) -> Optional[Path]:
+        """Locate subtitle_gen caption-JSON cue data for a subtitle source.
+
+        The premium renderer needs {start, end, text} cues. subtitle_gen
+        writes them as ``*.caption.json``; accept that file directly, or as
+        a sibling of a provided .srt/.vtt. Returns None only when cue data
+        is genuinely unavailable — the sole case where the legacy ASS burn
+        may run.
+        """
+        if subtitle_path.name.endswith(".caption.json"):
+            return subtitle_path if subtitle_path.exists() else None
+        sibling = subtitle_path.with_suffix(".caption.json")
+        return sibling if sibling.exists() else None
+
+    @staticmethod
+    def _caption_project_dir(output_path: Path) -> Path:
+        """Nearest ancestor that is a project workspace (has project.json
+        or caption_settings.json); falls back to the output's directory.
+
+        CaptionSettings.load() returns the premium_high_contrast defaults
+        when no caption_settings.json exists, so every normal project gets
+        the premium preset without any configuration.
+        """
+        for parent in [output_path.parent, *output_path.parent.parents]:
+            if (parent / "project.json").exists() or (
+                parent / "caption_settings.json"
+            ).exists():
+                return parent
+        return output_path.parent
+
+    def _premium_caption_burn(
+        self, video_in: Path, cues_path: Path, output_path: Path
+    ) -> ToolResult:
+        """Shared premium burn for _compose and the burn_subtitles operation.
+
+        Loads the project's CaptionSettings and burns via
+        lib.caption_render.burn_captions, whose readability gate blocks the
+        export on failure. A readability failure is FINAL: no legacy ASS
+        fallback, and no final output file is produced.
+        """
+        from lib.caption_readability import CaptionReadabilityError
+        from lib.caption_render import CaptionRenderError, burn_captions
+        from lib.caption_settings import CaptionSettings, CaptionSettingsError
+
+        project_dir = self._caption_project_dir(Path(output_path))
+        try:
+            settings = CaptionSettings.load(project_dir)
+        except CaptionSettingsError as exc:
+            return ToolResult(
+                success=False,
+                error=f"Invalid caption settings in {project_dir}: {exc}",
+            )
+        try:
+            cues = json.loads(
+                Path(cues_path).read_text(encoding="utf-8")
+            ).get("cues", [])
+        except (OSError, json.JSONDecodeError) as exc:
+            return ToolResult(
+                success=False,
+                error=f"Unreadable caption cue data {cues_path}: {exc}",
+            )
+        if not cues:
+            return ToolResult(
+                success=False, error=f"No cues in caption data: {cues_path}"
+            )
+        try:
+            result = burn_captions(video_in, cues, settings, output_path)
+        except CaptionReadabilityError as exc:
+            return ToolResult(
+                success=False,
+                error=f"Caption readability gate blocked the export: {exc}",
+            )
+        except CaptionRenderError as exc:
+            return ToolResult(
+                success=False, error=f"Premium caption burn failed: {exc}"
+            )
+        return ToolResult(
+            success=True,
+            data={
+                "caption_renderer": "premium",
+                "caption_preset": settings.caption_preset,
+                "cue_count": result["cue_count"],
+                "readability": result["readability"],
+                "output": str(output_path),
+            },
+            artifacts=[str(output_path)],
+        )
 
     @staticmethod
     def _build_atempo(factor: float) -> str:
