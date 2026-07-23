@@ -83,13 +83,58 @@ closing-card logo, and/or a subtle persistent corner mark (top-right,
 inside the safe margin, aspect preserved, restrained opacity). No logo, no
 problem — every card renders normally without one.
 
+## Motion and atmosphere (Phase 3B1)
+
+With the preset on, your local photos and stills gently move instead of
+sitting frozen, a soft warm light warms the frame, and a few faint golden
+particles drift upward. All of it is restrained by default, needs no
+configuration, and runs entirely on this computer.
+
+| Setting | Default | Notes |
+|---|---|---|
+| `still_motion_direction` | `in` | Also `out`, `left`, `right`, `up`, `down` |
+| `still_motion_intensity` | `0.12` | 0–1; `0` turns still motion off |
+| `warm_light_intensity` | `0.18` | 0–1; `0` turns the warm light off |
+| `particle_intensity` | `0.15` | 0–1; `0` turns particles off |
+| `particle_seed` | `7` | See below |
+| `lower_third_name` | *(empty)* | Person's name; empty = no lower third |
+| `lower_third_role` | *(empty)* | Role/title line under the name |
+| `lower_third_enabled` | `true` | Set `false` to suppress even with a name |
+| `lower_third_position` | `left` | Or `center` |
+
+A single scene can override the motion direction with
+`"motion_direction"` on that scene. Motion is computed from the scene's
+own clock — it never freezes early, never shows past the photo's edges,
+and never changes scene timing or video length.
+
+**About the particle seed:** the particles are "random-looking" but
+completely repeatable. The seed is the recipe number — render the same
+project twice and every particle lands in exactly the same place; change
+the seed and you get a different (equally subtle) arrangement.
+
+**Lower thirds:** set a name (and optionally a role) and a branded lower
+third slides in near the start of the video, holds, and slides out. It
+automatically sits **above** the caption area: the exact caption space is
+calculated from your own Phase 2 caption settings (font size, lines,
+margins, safe-area override included), so captions and the lower third
+can never overlap. In a video without captions, the lower third simply
+uses its normal position near the bottom.
+
+## Backgrounds today and tomorrow
+
+Scene backgrounds currently come from still images already on your
+computer (free, offline) via a small internal seam
+(`lib/scene_background.py`). Future sources — local video, stock or
+generated imagery — will plug into that same seam, and any paid source
+must present a cost estimate, a declared maximum cost, and pass the daily
+budget gate before it can deliver anything. None of that exists yet.
+
 ## Works with what you already have
 
 Phase 1 narration settings and Phase 2 premium captions (including the
 readability gate) are untouched and continue to work alongside the preset.
 
-## Deferred to Checkpoint B
+## Deferred work
 
-Lower thirds, parallax/Ken Burns motion, warm-light overlays, particles,
-background music and ducking, video backgrounds, stock or AI imagery, and
-any preset editor UI.
+Local-video backgrounds, stock providers (Pexels/Pixabay), AI-generated
+imagery, background music and narration ducking, and any preset editor UI.

@@ -26,6 +26,12 @@ TRANSITION_STYLES = {"fade_through_background", "soft_rise"}
 TRANSITION_DURATION_RANGE = (0.2, 1.5)
 LOGO_PLACEMENTS = {"none", "intro", "closing", "corner", "intro_closing", "all"}
 
+# Phase 3B1: motion & lower-third vocabulary.
+STILL_MOTION_DIRECTIONS = {"in", "out", "left", "right", "up", "down"}
+LOWER_THIRD_POSITIONS = {"left", "center"}
+INTENSITY_RANGE = (0.0, 1.0)  # 0 = explicitly off
+PARTICLE_SEED_RANGE = (0, 2**31 - 1)
+
 _HEX_COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 # Fixed cinematic_ministry palette values not exposed as settings.
@@ -61,6 +67,16 @@ class VisualSettings:
     title_secondary: str = ""
     closing_primary: str = ""
     closing_secondary: str = ""
+    # Phase 3B1 — every default is restrained; 0 intensity disables cleanly.
+    still_motion_direction: str = "in"
+    still_motion_intensity: float = 0.12
+    warm_light_intensity: float = 0.18
+    particle_intensity: float = 0.15
+    particle_seed: int = 7
+    lower_third_name: str = ""
+    lower_third_role: str = ""
+    lower_third_enabled: bool = True  # active only when a name is supplied
+    lower_third_position: str = "left"
 
     @property
     def is_active(self) -> bool:
@@ -97,6 +113,39 @@ class VisualSettings:
                 f"logo_placement must be one of {sorted(LOGO_PLACEMENTS)}, "
                 f"got {self.logo_placement!r}."
             )
+        if self.still_motion_direction not in STILL_MOTION_DIRECTIONS:
+            raise VisualSettingsError(
+                f"still_motion_direction must be one of "
+                f"{sorted(STILL_MOTION_DIRECTIONS)}, got "
+                f"{self.still_motion_direction!r}."
+            )
+        lo, hi = INTENSITY_RANGE
+        for field in ("still_motion_intensity", "warm_light_intensity",
+                      "particle_intensity"):
+            value = getattr(self, field)
+            if not (lo <= float(value) <= hi):
+                raise VisualSettingsError(
+                    f"{field} must be within {INTENSITY_RANGE} (0 disables), "
+                    f"got {value}."
+                )
+        if not isinstance(self.particle_seed, int) or not (
+            PARTICLE_SEED_RANGE[0] <= self.particle_seed <= PARTICLE_SEED_RANGE[1]
+        ):
+            raise VisualSettingsError(
+                f"particle_seed must be an integer within {PARTICLE_SEED_RANGE}, "
+                f"got {self.particle_seed!r}."
+            )
+        if self.lower_third_position not in LOWER_THIRD_POSITIONS:
+            raise VisualSettingsError(
+                f"lower_third_position must be one of "
+                f"{sorted(LOWER_THIRD_POSITIONS)}, got "
+                f"{self.lower_third_position!r}."
+            )
+        if not isinstance(self.lower_third_enabled, bool):
+            raise VisualSettingsError(
+                f"lower_third_enabled must be a boolean, got "
+                f"{self.lower_third_enabled!r}."
+            )
         return self
 
     def theme_config(self) -> dict:
@@ -132,9 +181,20 @@ class VisualSettings:
             "titleSecondary": self.title_secondary,
             "closingPrimary": self.closing_primary,
             "closingSecondary": self.closing_secondary,
+            "stillMotionDirection": self.still_motion_direction,
+            "stillMotionIntensity": float(self.still_motion_intensity),
+            "warmLightIntensity": float(self.warm_light_intensity),
+            "particleIntensity": float(self.particle_intensity),
+            "particleSeed": int(self.particle_seed),
         }
         if self.ministry_logo:
             props["logo"] = self.ministry_logo
+        if self.lower_third_enabled and self.lower_third_name.strip():
+            props["lowerThird"] = {
+                "name": self.lower_third_name,
+                "role": self.lower_third_role,
+                "position": self.lower_third_position,
+            }
         return props
 
     def save(self, project_dir: Path) -> Path:

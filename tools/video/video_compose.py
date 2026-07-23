@@ -1748,7 +1748,19 @@ class VideoCompose(BaseTool):
         # --- Phase 3A: project visual preset (cinematic_ministry) --------
         # Applied BEFORE the playbook fallback so precedence is:
         # explicit themeConfig > visual preset > playbook-derived theme.
-        props, preset_error = self._apply_visual_preset(props, output_path)
+        # Render dimensions are resolved first: caption-band geometry
+        # (Phase 3B1) depends on the real output size.
+        render_w, render_h = 1920, 1080
+        if inputs.get("profile"):
+            try:
+                from lib.media_profiles import get_profile
+                p = get_profile(inputs["profile"])
+                render_w, render_h = p.width, p.height
+            except (ImportError, ValueError):
+                pass
+        props, preset_error = self._apply_visual_preset(
+            props, output_path, render_w, render_h
+        )
         if preset_error is not None:
             return preset_error
         applied_preset = (props.get("ministry") or {}).get("preset")
@@ -1870,7 +1882,11 @@ class VideoCompose(BaseTool):
         )
 
     def _apply_visual_preset(
-        self, props: dict[str, Any], output_path: Path
+        self,
+        props: dict[str, Any],
+        output_path: Path,
+        width: int = 1920,
+        height: int = 1080,
     ) -> tuple[dict[str, Any], ToolResult | None]:
         """Apply the project's visual preset to Remotion props (Phase 3A).
 
@@ -1925,20 +1941,90 @@ class VideoCompose(BaseTool):
             if not logo_path.is_absolute():
                 logo_path = project_dir / logo_path
             if logo_path.exists():
-                # Embed as a data URI: headless Chrome refuses file:// for
-                # <Img> resources served from the bundled composition, and
-                # branding marks are small enough to inline safely.
-                import base64
-                mime = "image/svg+xml" if logo_path.suffix.lower() == ".svg" \
-                    else f"image/{logo_path.suffix.lstrip('.').lower() or 'png'}"
-                encoded = base64.b64encode(logo_path.read_bytes()).decode("ascii")
-                ministry["logo"] = f"data:{mime};base64,{encoded}"
+                ministry["logo"] = self._image_data_uri(logo_path)
             else:
                 ministry.pop("logo")  # optional — never required for render
+
+        # --- Phase 3B1: dynamic caption safe-area contract ----------------
+        # Reserve the caption band for lower thirds/particles ONLY when this
+        # render will actually carry captions; otherwise 0 lets the lower
+        # third use its normal safe-bottom placement.
+        sub_source = (props.get("subtitles") or {}).get("source")
+        has_captions = bool(props.get("captions")) or bool(
+            sub_source and self._caption_cues_path(Path(sub_source))
+        )
+        ministry["captionReservedBottom"] = (
+            self._caption_reserved_bottom(project_dir, width, height)
+            if has_captions else 0
+        )
+
+        # Preset-only activation of the lower third: inject one overlay
+        # window when a name is configured and none was authored. Overlays
+        # never change cut boundaries or total duration.
+        if ministry.get("lowerThird"):
+            overlays = props.setdefault("overlays", [])
+            if not any(o.get("type") == "ministry_lower_third" for o in overlays):
+                end = max(
+                    (c.get("out_seconds", 0.0) for c in props.get("cuts", [])),
+                    default=0.0,
+                )
+                if end > 2.5:
+                    overlays.append({
+                        "type": "ministry_lower_third",
+                        "in_seconds": 1.0,
+                        "out_seconds": min(7.0, end - 0.5),
+                    })
         props["ministry"] = ministry
+
+        # Local stills route through the SceneBackground seam and are
+        # embedded as data URIs (headless Chrome blocks file:// images).
+        from lib.scene_background import SceneBackground
+        for cut in props.get("cuts", []):
+            src = cut.get("source", "")
+            if src.startswith("file://"):
+                local = Path(src.replace("file:///", "").replace("file://", ""))
+                try:
+                    still = SceneBackground.local_still(local)
+                    cut["source"] = self._image_data_uri(still.resolve())
+                except Exception:
+                    pass  # not a supported still — leave legacy resolution
 
         props["cuts"] = map_cuts_for_preset(props.get("cuts", []))
         return props, None
+
+    @staticmethod
+    def _image_data_uri(path: Path) -> str:
+        """Inline a local image: headless Chrome refuses file:// resources."""
+        import base64
+        ext = path.suffix.lstrip(".").lower() or "png"
+        mime = "image/svg+xml" if ext == "svg" \
+            else f"image/{'jpeg' if ext == 'jpg' else ext}"
+        return f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
+
+    @staticmethod
+    def _caption_reserved_bottom(project_dir: Path, width: int, height: int) -> int:
+        """Worst-case premium-caption band, measured UP from the bottom (px).
+
+        Derived from the project's loaded Phase 2 CaptionSettings (including
+        font size, max lines, bottom margin, and safe-area overrides) and
+        the same font metrics the premium caption renderer lays out with —
+        never a copied constant. Phase 2 files are only imported.
+        """
+        from lib.caption_settings import CaptionSettings
+        style = CaptionSettings.load(project_dir).resolved(width, height)
+        try:
+            from lib.caption_render import load_caption_font
+            ascent, descent = load_caption_font(style).getmetrics()
+            line_height = ascent + descent
+        except Exception:
+            # No usable caption font (captions could not render either);
+            # approximate with the typical Pillow ascent+descent ratio.
+            line_height = round(style["font_px"] * 1.3)
+        n = style["max_lines"]
+        panel_h = (
+            n * line_height + (n - 1) * style["line_spacing"] + 2 * style["pad_y"]
+        )
+        return style["bottom_margin"] + style["reserved_bottom"] + panel_h
 
     # ------------------------------------------------------------------
     # Final self-review — mandatory post-render inspection

@@ -64,7 +64,25 @@ import {
   MinistryTitleCard,
   type MinistryConfig,
 } from "./components/MinistryCards";
+import {
+  MinistryLowerThird,
+  MinistryParticles,
+  MinistryWarmLight,
+  ParallaxStill,
+} from "./components/MinistryMotion";
 import { resolveTheme, type ThemeConfig, DEFAULT_THEME } from "./Root";
+
+// Phase 3B1 additions to the ministry props (additive; MinistryCards'
+// MinistryConfig stays untouched).
+type MinistryMotionConfig = MinistryConfig & {
+  stillMotionDirection?: string;
+  stillMotionIntensity?: number;
+  warmLightIntensity?: number;
+  particleIntensity?: number;
+  particleSeed?: number;
+  captionReservedBottom?: number; // px measured UP from the bottom edge
+  lowerThird?: { name?: string; role?: string; position?: string };
+};
 
 // Load Space Grotesk font for cinematic typography
 const { fontFamily } = loadFont("normal", {
@@ -266,6 +284,7 @@ interface Cut {
   // Ministry cards (cinematic_ministry preset)
   reference?: string; // scripture reference, e.g. "Hebrews 11:1"
   transition_style?: string; // per-cut override of the preset transition
+  motion_direction?: string; // per-cut still-motion override (in/out/left/right/up/down)
   transform?: {
     animation?: string;
     scale?: number;
@@ -291,7 +310,7 @@ interface Cut {
 }
 
 interface Overlay {
-  type: "section_title" | "stat_reveal" | "hero_title" | "provider_chip";
+  type: "section_title" | "stat_reveal" | "hero_title" | "provider_chip" | "ministry_lower_third";
   in_seconds: number;
   out_seconds: number;
   text?: string;
@@ -548,7 +567,7 @@ const BackgroundVideoLayer: React.FC<{
   );
 };
 
-const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig; ministry?: MinistryConfig }> = ({ cut, theme, ministry }) => {
+const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig; ministry?: MinistryMotionConfig }> = ({ cut, theme, ministry }) => {
   // Wrap component with background video or image if specified
   const maybeWrapWithBg = (element: React.ReactElement) => {
     if (cut.backgroundVideo) {
@@ -779,7 +798,22 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig; ministry?: Ministr
   // --- Media types (image / video fallback) ---
   const animation = cut.animation || cut.transform?.animation;
 
-  if (cut.source && isImage(cut.source)) {
+  // Data-URI stills (the production path inlines local images) don't match
+  // the extension check, so test both forms.
+  const isStillSource =
+    !!cut.source && (isImage(cut.source) || cut.source.startsWith("data:image/"));
+  if (isStillSource) {
+    // cinematic_ministry stills get deterministic parallax/drift; zero
+    // intensity (or no preset) falls through to the legacy ImageScene.
+    if (ministry?.preset && (ministry.stillMotionIntensity ?? 0) > 0) {
+      return maybeWrapWithBg(
+        <ParallaxStill
+          src={resolveAsset(cut.source)}
+          direction={cut.motion_direction || ministry.stillMotionDirection}
+          intensity={ministry.stillMotionIntensity}
+        />
+      );
+    }
     return maybeWrapWithBg(<ImageScene src={cut.source} animation={animation} />);
   }
 
@@ -800,7 +834,26 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig; ministry?: Ministr
 // Overlay renderer
 // ---------------------------------------------------------------------------
 
-const OverlayRenderer: React.FC<{ overlay: Overlay }> = ({ overlay }) => {
+const OverlayRenderer: React.FC<{
+  overlay: Overlay;
+  theme: ThemeConfig;
+  ministry?: MinistryMotionConfig;
+}> = ({ overlay, theme, ministry }) => {
+  if (overlay.type === "ministry_lower_third" && ministry?.lowerThird?.name) {
+    return (
+      <MinistryLowerThird
+        name={overlay.text || ministry.lowerThird.name}
+        role={overlay.subtitle || ministry.lowerThird.role}
+        position={overlay.position || ministry.lowerThird.position}
+        accentColor={overlay.accentColor || theme.accentColor}
+        textColor={theme.textColor}
+        mutedTextColor={theme.mutedTextColor}
+        headingFont={theme.headingFont}
+        bodyFont={theme.bodyFont}
+        reservedBottom={ministry.captionReservedBottom ?? 0}
+      />
+    );
+  }
   if (overlay.type === "section_title") {
     return (
       <SectionTitle
@@ -850,7 +903,7 @@ export const Explainer: React.FC<ExplainerProps> = (props) => {
   const theme = resolveTheme(props as Record<string, unknown>);
 
   // Ministry branding (cinematic_ministry preset) — optional, never required
-  const ministry = props.ministry as MinistryConfig | undefined;
+  const ministry = props.ministry as MinistryMotionConfig | undefined;
   const cornerPlacement = ministry?.logoPlacement || "all";
   const showCornerMark =
     !!ministry?.logo && (cornerPlacement === "corner" || cornerPlacement === "all");
@@ -872,6 +925,19 @@ export const Explainer: React.FC<ExplainerProps> = (props) => {
         );
       })}
 
+      {/* Layer 1b: cinematic_ministry atmosphere — warm light + seeded
+          particles. Pure functions of frame; no timing impact. */}
+      {ministry?.preset && (
+        <MinistryWarmLight intensity={ministry.warmLightIntensity ?? 0} />
+      )}
+      {ministry?.preset && (
+        <MinistryParticles
+          seed={ministry.particleSeed ?? 7}
+          intensity={ministry.particleIntensity ?? 0}
+          reservedBottom={ministry.captionReservedBottom ?? 0}
+        />
+      )}
+
       {/* Layer 2: Overlays (section titles, stat reveals, hero titles) */}
       {overlays?.map((overlay, i) => {
         const from = Math.round(overlay.in_seconds * fps);
@@ -881,7 +947,7 @@ export const Explainer: React.FC<ExplainerProps> = (props) => {
 
         return (
           <Sequence key={`overlay-${i}`} from={from} durationInFrames={duration}>
-            <OverlayRenderer overlay={overlay} />
+            <OverlayRenderer overlay={overlay} theme={theme} ministry={ministry} />
           </Sequence>
         );
       })}
