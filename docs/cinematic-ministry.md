@@ -129,6 +129,54 @@ generated imagery — will plug into that same seam, and any paid source
 must present a cost estimate, a declared maximum cost, and pass the daily
 budget gate before it can deliver anything. None of that exists yet.
 
+## Background music with narration ducking (Phase 3B2)
+
+Point your project at a music file already on this computer and it is
+mixed under the video automatically — looped if it's shorter than the
+video, trimmed if longer, faded in and out, and **ducked** (turned down)
+whenever the narrator speaks, recovering smoothly afterward. The
+narration itself is never touched: it passes to the final mix with no
+volume change, no compression, and no normalization.
+
+Settings live in `music_settings.json` in your project folder:
+
+| Setting | Default | Bounds | Notes |
+|---|---|---|---|
+| `music_path` | *(empty)* | local file only | Empty = no music; URLs rejected |
+| `music_gain_db` | `-10` | −40 … −8 | Music level; never above −8 dB |
+| `music_fade_in_seconds` | `1.5` | 0 … 10 | 0 = no fade |
+| `music_fade_out_seconds` | `2.0` | 0 … 10 | 0 = no fade |
+| `ducking_enabled` | `true` | — | Duck music under narration |
+
+Example:
+
+```json
+{
+  "music_path": "assets/worship-bed.mp3",
+  "music_gain_db": -18,
+  "music_fade_out_seconds": 3.0
+}
+```
+
+Behavior notes:
+
+- **No music configured:** the render is completely untouched — no
+  re-encode, no warnings, byte-for-byte the same output as before.
+- **Relative paths** resolve from the project folder; absolute local
+  paths also work. Web addresses are rejected — nothing is downloaded.
+- **Invalid files** (missing, unsupported, or corrupt) stop the render
+  with a clear message naming just the file, and no half-finished video
+  is left behind.
+- **Duration is sacred:** music conforms to the video's length; the video
+  is never lengthened, shortened, and narration is never cut. If a
+  narration track somehow runs past the video, the mix refuses rather
+  than trimming the voice.
+- **How ducking protects narration:** the narrator's own audio acts as
+  the control signal for a sidechain compressor on the music — when the
+  voice is present the music settles about 10–12 dB lower (audible but
+  clearly behind the voice), and about half a second after the voice
+  stops it glides back up. The voice itself passes through untouched.
+
 ## Works with what you already have
 
 Phase 1 narration settings and Phase 2 premium captions (including the
@@ -137,4 +185,4 @@ readability gate) are untouched and continue to work alongside the preset.
 ## Deferred work
 
 Local-video backgrounds, stock providers (Pexels/Pixabay), AI-generated
-imagery, background music and narration ducking, and any preset editor UI.
+imagery, music downloading or catalogues, and any preset editor UI.

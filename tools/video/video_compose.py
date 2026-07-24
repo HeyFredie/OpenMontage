@@ -1495,6 +1495,17 @@ class VideoCompose(BaseTool):
 
             render_result = self._compose(compose_inputs)
 
+        # --- Phase 3B2: local background music + narration ducking --------
+        # Bypassed completely (no re-encode, no warning) when the project
+        # configures no music. On music failure the final output is removed:
+        # a music-enabled render never "succeeds" as a silent base render.
+        if render_result.success and output_path.exists():
+            music_result = self._mix_background_music(output_path)
+            if music_result is not None:
+                if not music_result.success:
+                    return music_result
+                render_result.data["background_music"] = music_result.data
+
         # --- Post-render: mandatory final self-review ---
         if render_result.success and output_path.exists():
             final_review = self._run_final_review(
@@ -2025,6 +2036,233 @@ class VideoCompose(BaseTool):
             n * line_height + (n - 1) * style["line_spacing"] + 2 * style["pad_y"]
         )
         return style["bottom_margin"] + style["reserved_bottom"] + panel_h
+
+    # ------------------------------------------------------------------
+    # Phase 3B2 — local background music with narration ducking
+    # ------------------------------------------------------------------
+
+    # Fixed, speech-oriented ducking constants (approved; not user-tunable).
+    # Calibrated for ~10-12 dB music reduction under real narration: the
+    # earlier threshold=0.015/ratio=10 measured ~20 dB, which buried the bed.
+    _DUCK_PARAMS = "threshold=0.03:ratio=5:attack=20:release=600"
+    _AUDIO_FMT = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+    _NARRATION_OVERHANG_TOLERANCE = 0.25  # seconds past video end → fail safely
+
+    @staticmethod
+    def _probe_stream_duration(path: Path, selector: str) -> float | None:
+        """Duration of one stream (e.g. 'v:0', 'a:0'); None if unavailable."""
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", selector,
+             "-show_entries", "stream=duration", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True,
+        )
+        line = proc.stdout.strip().splitlines()[0].strip() \
+            if proc.returncode == 0 and proc.stdout.strip() else ""
+        try:
+            value = float(line)
+        except ValueError:
+            return None
+        import math
+        return value if math.isfinite(value) and value > 0 else None
+
+    @staticmethod
+    def _probe_format_duration(path: Path) -> float | None:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True,
+        )
+        try:
+            value = float(proc.stdout.strip().splitlines()[0])
+        except (ValueError, IndexError):
+            return None
+        return value if value > 0 else None
+
+    @classmethod
+    def _build_music_graph(cls, settings, duration: float, has_narration: bool) -> str:
+        """The approved Phase 3B2 filtergraph.
+
+        Narration branch carries NO gain/compressor/limiter/normalization —
+        only format conversion, silence padding to D, trim, timestamp reset,
+        and split. Music alone is gained, faded, and ducked. amix uses
+        duration=first + normalize=0; valid because the narration branch is
+        padded and trimmed to exactly D beforehand.
+        """
+        d = f"{duration:.6f}"
+        fade_in = min(max(0.0, float(settings.music_fade_in_seconds)), duration)
+        fade_out = min(max(0.0, float(settings.music_fade_out_seconds)), duration)
+        music = [f"atrim=duration={d}", "asetpts=PTS-STARTPTS", cls._AUDIO_FMT,
+                 f"volume={float(settings.music_gain_db)}dB"]
+        if fade_in > 0:
+            music.append(f"afade=t=in:st=0:d={fade_in:.3f}")
+        if fade_out > 0:
+            music.append(
+                f"afade=t=out:st={max(0.0, duration - fade_out):.3f}:d={fade_out:.3f}"
+            )
+        music_chain = ",".join(music)
+        if not has_narration:
+            return f"[1:a]{music_chain}[aout]"
+        narration_chain = (
+            f"[0:a:0]{cls._AUDIO_FMT},apad,atrim=duration={d},asetpts=PTS-STARTPTS"
+        )
+        if settings.ducking_enabled:
+            # The split feeds the sidechain key; both carry identical samples.
+            narration = f"{narration_chain},asplit=2[nar][key]"
+            duck = (
+                f"[music][key]sidechaincompress={cls._DUCK_PARAMS}[ducked_music];"
+                f"[nar][ducked_music]"
+            )
+        else:
+            narration = f"{narration_chain}[nar]"
+            duck = "[nar][music]"
+        return (
+            f"{narration};[1:a]{music_chain}[music];{duck}"
+            f"amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+            f"atrim=duration={d},asetpts=PTS-STARTPTS[aout]"
+        )
+
+    def _validate_music_mix(
+        self, mixed: Path, duration: float, narration_duration: float | None
+    ) -> str | None:
+        """Return a sanitized error string, or None when the mix is sound."""
+        streams = [
+            token.strip().strip(",")
+            for token in subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type",
+                 "-of", "csv=p=0", str(mixed)],
+                capture_output=True, text=True,
+            ).stdout.split()
+        ]
+        if streams.count("video") != 1 or streams.count("audio") != 1:
+            return (f"Music mix produced unexpected streams {streams} — "
+                    "expected exactly one video and one audio stream.")
+        # v:0 stream duration first; container duration as the sanctioned
+        # fallback (some stream-copied outputs carry no stream-level tag).
+        video_dur = self._probe_stream_duration(mixed, "v:0") \
+            or self._probe_format_duration(mixed)
+        if video_dur is None or abs(video_dur - duration) > 0.1:
+            return (f"Music mix changed the video duration "
+                    f"({video_dur} vs {duration:.2f}s).")
+        audio_dur = self._probe_stream_duration(mixed, "a:0")
+        if audio_dur is None or audio_dur < duration - 0.25:
+            return (f"Mixed audio ({audio_dur}s) does not cover the video "
+                    f"duration ({duration:.2f}s).")
+        if narration_duration and audio_dur < narration_duration - 0.1:
+            return "Mixed audio is shorter than the narration — narration truncated."
+        for seek in (0.0, max(0.0, duration - 0.5)):
+            probe = subprocess.run(
+                ["ffmpeg", "-v", "error", "-ss", f"{seek:.3f}", "-i", str(mixed),
+                 "-t", "0.5", "-f", "null", "-"],
+                capture_output=True, text=True,
+            )
+            if probe.returncode != 0:
+                return f"Mixed output failed to decode near t={seek:.1f}s."
+        return None
+
+    def _mix_background_music(self, output_path: Path) -> ToolResult | None:
+        """Mix local project music under the render's narration (Phase 3B2).
+
+        Returns None when the project configures no music — a complete
+        bypass. Lifecycle: base render moves to a pre-music temp, the mix
+        lands in a second temp, validation gates the atomic promote to the
+        final path, and every failure removes the temps so no partial or
+        silent-base output remains at the final path.
+        """
+        from lib.music_settings import (
+            SUPPORTED_MUSIC_SUFFIXES,
+            MusicSettings,
+            MusicSettingsError,
+        )
+        output_path = Path(output_path)
+        project_dir = self._caption_project_dir(output_path)
+        try:
+            settings = MusicSettings.load(project_dir)
+        except MusicSettingsError as exc:
+            output_path.unlink(missing_ok=True)
+            return ToolResult(success=False, error=f"Invalid music settings: {exc}")
+        if not settings.has_music:
+            return None  # no-music bypass: output untouched
+
+        pre_music = output_path.with_name(output_path.stem + ".premusic.tmp.mp4")
+        mixed_tmp = output_path.with_name(output_path.stem + ".musicmix.tmp.mp4")
+        output_path.replace(pre_music)  # final path is now absent until success
+        try:
+            music_path = settings.resolve_music_path(project_dir)
+            name = music_path.name  # sanitized: basename only in errors
+            if not music_path.is_file():
+                return ToolResult(
+                    success=False, error=f"Background music file not found: {name}")
+            if music_path.suffix.lower() not in SUPPORTED_MUSIC_SUFFIXES:
+                return ToolResult(
+                    success=False,
+                    error=f"Unsupported background music format: {name}")
+            music_probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "a:0",
+                 "-show_entries", "stream=codec_name", "-of", "csv=p=0",
+                 str(music_path)],
+                capture_output=True, text=True,
+            )
+            if music_probe.returncode != 0 or not music_probe.stdout.strip():
+                return ToolResult(
+                    success=False,
+                    error=f"Background music file has no decodable audio: {name}")
+
+            # Authoritative duration: the rendered primary video stream;
+            # container duration is only a fallback.
+            duration = self._probe_stream_duration(pre_music, "v:0") \
+                or self._probe_format_duration(pre_music)
+            if not duration:
+                return ToolResult(
+                    success=False,
+                    error="Could not determine the rendered video duration "
+                          "for the music mix.")
+            narration_duration = self._probe_stream_duration(pre_music, "a:0")
+            has_narration = narration_duration is not None
+            if has_narration and narration_duration > duration + \
+                    self._NARRATION_OVERHANG_TOLERANCE:
+                return ToolResult(
+                    success=False,
+                    error=(f"Narration audio ({narration_duration:.2f}s) extends "
+                           f"beyond the video ({duration:.2f}s) past the "
+                           f"{self._NARRATION_OVERHANG_TOLERANCE}s tolerance; "
+                           "refusing to cut narration."))
+
+            graph = self._build_music_graph(settings, duration, has_narration)
+            cmd = [
+                "ffmpeg", "-y", "-v", "error", "-i", str(pre_music),
+                "-stream_loop", "-1", "-i", str(music_path),
+                "-filter_complex", graph,
+                "-map", "0:v:0", "-map", "[aout]",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+                str(mixed_tmp),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                return ToolResult(
+                    success=False,
+                    error=(f"Background music mix failed for {name}: "
+                           f"{(proc.stderr or '').strip()[-400:]}"))
+            error = self._validate_music_mix(mixed_tmp, duration, narration_duration)
+            if error:
+                return ToolResult(success=False, error=error)
+            mixed_tmp.replace(output_path)  # atomic promote after validation
+            return ToolResult(
+                success=True,
+                data={
+                    "music": name,
+                    "music_gain_db": float(settings.music_gain_db),
+                    "ducking": bool(settings.ducking_enabled and has_narration),
+                    "duration": round(duration, 3),
+                    "output": str(output_path),
+                },
+                artifacts=[str(output_path)],
+            )
+        finally:
+            for tmp in (pre_music, mixed_tmp):
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------------
     # Final self-review — mandatory post-render inspection
